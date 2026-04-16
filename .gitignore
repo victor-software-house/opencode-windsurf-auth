@@ -25,3 +25,4 @@ coverage/
 captures/
 tests/fixtures/
 *.pcap
+prompts.db
