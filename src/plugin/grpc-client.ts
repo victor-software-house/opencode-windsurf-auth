@@ -252,8 +252,10 @@ function buildChatRequest(
     request.push(...encodeString(3, systemPrompt));
   }
 
-  // Field 4: model enum
-  request.push(...encodeVarintField(4, modelEnum));
+  // Field 4: model enum (skip for string-UID models where enum is 0)
+  if (modelEnum > 0) {
+    request.push(...encodeVarintField(4, modelEnum));
+  }
 
   // Field 5: chat_model_name (string) if provided
   if (modelName) {
@@ -493,7 +495,7 @@ export function streamChat(
   const { csrfToken, port, apiKey, version } = credentials;
   const resolved = resolveModel(options.model);
   const modelEnum = resolved.enumValue;
-  const modelName = resolved.variant ? `${resolved.modelId}:${resolved.variant}` : resolved.modelId;
+  const modelName = resolved.modelUid ?? (resolved.variant ? `${resolved.modelId}:${resolved.variant}` : resolved.modelId);
   const body = buildChatRequest(apiKey, version, modelEnum, options.messages, modelName);
 
   return new Promise((resolve, reject) => {
@@ -586,7 +588,7 @@ export async function* streamChatGenerator(
   const { csrfToken, port, apiKey, version } = credentials;
   const resolved = resolveModel(options.model);
   const modelEnum = resolved.enumValue;
-  const modelName = resolved.variant ? `${resolved.modelId}:${resolved.variant}` : resolved.modelId;
+  const modelName = resolved.modelUid ?? (resolved.variant ? `${resolved.modelId}:${resolved.variant}` : resolved.modelId);
   const body = buildChatRequest(apiKey, version, modelEnum, options.messages, modelName);
 
   const client = http2.connect(`http://localhost:${port}`);
