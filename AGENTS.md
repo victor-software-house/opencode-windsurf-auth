@@ -171,10 +171,54 @@ Variants are separated by `:` (OpenCode convention) or `-` suffix. Supported via
 
 Two types of model identifiers exist:
 
-1. **Enum-based** (traditional): Numeric protobuf enum value in gRPC field 4. Used by older models (Claude 3.x-4.5, GPT-4.x-5.2, Gemini 2.x-3.0, etc.)
-2. **String-UID** (newer): Server-side routing via string model UID in gRPC field 5. Used by Claude 4.6, GPT-5.3-Codex, Gemini 3.1 Pro, Kimi K2.5, GLM-5, Minimax M2.5.
+1. **Enum-based** (works via `RawGetChatMessage`): Numeric protobuf enum value in gRPC field 4. Used by older models (Claude 3.x-4.5, GPT-4.x-5.2, Gemini 2.x-3.0, etc.). Field 5 (`chat_model_name`) is **ignored** by the server — routing is purely enum-based.
+2. **String-UID** (requires Cascade flow): Models with no protobuf enum (Claude 4.6, GPT-5.3-Codex, Gemini 3.1 Pro, Kimi K2.5, GLM-5, Minimax M2.5). These have NO enum values in extension.js and CANNOT be routed via `RawGetChatMessage`. They require the full Cascade agent protocol.
 
-String-UID models set `defaultModelUid` / `modelUid` in the variant catalog. When `modelUid` is present, `resolveModel()` returns it and `buildChatRequest()` sends it in field 5.
+#### String-UID Routing — Investigation Results (Feb 2026)
+
+**Confirmed**: `RawGetChatMessage` field 5 (`chat_model_name`) is completely ignored by the server. Testing proved:
+- `enum=353(CLAUDE_4_5_SONNET) + name=claude-sonnet-4-6` → permission_denied (routes to 4.5, ignores name)
+- `enum=281(CLAUDE_4_SONNET) + name=claude-sonnet-4-6` → OK (routes to 4-sonnet, ignores name)
+- `enum=0 + name=claude-sonnet-4-6` → internal error (enum=0 is invalid)
+- `GetChatMessage` endpoint → "unimplemented: GetChatMessage is deprecated :)"
+
+**The Cascade protocol** is the only way to route string-UID models. The flow is:
+
+```
+1. StartCascade (Unary RPC)
+   Path: /exa.language_server_pb.LanguageServerService/StartCascade
+   Request: field 1=Metadata, field 4=CortexTrajectorySource.CASCADE_CLIENT(1)
+   Response: field 1=cascade_id (string)
+
+2. StreamCascadeReactiveUpdates (ServerStreaming RPC)
+   Path: /exa.language_server_pb.LanguageServerService/StreamCascadeReactiveUpdates
+   Request: field 1=protocol_version(uint32=1), field 2=id(cascade_id)
+   Response: reactive update diffs/full_state containing trajectory steps
+
+3. SendUserCascadeMessage (Unary RPC)
+   Path: /exa.language_server_pb.LanguageServerService/SendUserCascadeMessage
+   Request:
+     field 3: Metadata
+     field 1: cascade_id (string)
+     field 2: items (repeated TextOrScopeItem) — field 1=text(string, oneof chunk)
+     field 5: CascadeConfig
+       └ field 1: CascadePlannerConfig
+           └ field 2: conversational (CascadeConversationalPlannerConfig, oneof, can be empty)
+           └ field 35: requested_model_uid (string, e.g. "claude-sonnet-4-6")
+```
+
+**Status**: Steps 1 and 3 work (tested, cascade starts and message is accepted). Step 2 response parsing is **not implemented** — the reactive update protocol uses a complex diff system (`exa.reactive_component_pb.MessageDiff/FieldDiff/SingularValue`) over serialized `CortexTrajectory` state. Text extraction from the response stream requires:
+- Parsing `StreamReactiveUpdatesResponse` field 3 (`full_state` bytes) as a `CortexTrajectory` protobuf
+- Or polling `GetCascadeTrajectorySteps` (Unary, returns `CortexTrajectoryStep[]`) after the cascade completes
+- The `CortexTrajectoryStep` contains the model's text output somewhere in its nested fields
+
+**Key protobuf types** (all in `/Applications/Windsurf.app/.../extensions/windsurf/dist/extension.js`):
+- `exa.cortex_pb.CascadeConfig` — field 1: planner_config
+- `exa.cortex_pb.CascadePlannerConfig` — field 35: requested_model_uid (string)
+- `exa.codeium_common_pb.TextOrScopeItem` — oneof chunk { field 1: text }
+- `exa.reactive_component_pb.StreamReactiveUpdatesResponse` — field 1: version, field 2: diff, field 3: full_state(bytes)
+
+**Note**: Field numbers > 15 require varint-encoded tags (e.g., field 35 tag = `(35<<3)|2 = 282`, needs 2-byte varint).
 
 Some models also use `MODEL_PRIVATE_*` enum placeholders (e.g., `MODEL_PRIVATE_12` = GPT-5.1) where the server dynamically assigns display names. These are treated as enum-based models.
 
@@ -261,6 +305,8 @@ Tool calling is **prompt-based**, not native gRPC tool support:
 - **No conversation continuity** — generates a new `conversation_id` per request (no multi-turn via Cascade sessions)
 - **No native tool execution** — tools are planned by Windsurf but executed by OpenCode
 - **Filters conversation history** — assistant/tool messages are stripped before sending to gRPC
+- **String-UID models broken** — Claude 4.6, GPT-5.3-Codex, Gemini 3.1 Pro, Kimi K2.5, GLM-5, Minimax M2.5 are listed in the catalog but return "internal error" because `RawGetChatMessage` ignores field 5. Requires implementing the Cascade protocol (see Model Routing Mechanisms above)
+- **Version sensitivity** — The metadata version string must match the running Windsurf version; stale versions trigger "Your Windsurf version is too old" errors from the server
 
 ## Related Projects
 

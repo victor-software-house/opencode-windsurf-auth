@@ -110,23 +110,57 @@ function getLanguageServerProcess(): string | null {
 }
 
 /**
+ * Parse a single language server process line into PID, CSRF, ext port, version
+ */
+function parseProcessLine(line: string): { pid: string; csrf: string; extPort: number; version: string } | null {
+  const pidMatch = line.match(/^\s*\S+\s+(\d+)/);
+  const csrfMatch = line.match(/--csrf_token\s+([a-f0-9-]+)/);
+  const portMatch = line.match(/--extension_server_port\s+(\d+)/);
+  const versionMatch = line.match(/--windsurf_version\s+([^\s]+)/);
+  if (!pidMatch || !csrfMatch || !portMatch) return null;
+  return {
+    pid: pidMatch[1],
+    csrf: csrfMatch[1],
+    extPort: parseInt(portMatch[1], 10),
+    version: versionMatch?.[1]?.split('+')[0] || '1.13.104',
+  };
+}
+
+/**
+ * Resolve the gRPC listening port for a given PID + extension_server_port
+ */
+function resolvePort(pid: string, extPort: number): number {
+  if (process.platform !== 'win32') {
+    try {
+      const lsof = execSync(
+        `lsof -a -p ${pid} -i -P -n 2>/dev/null | grep LISTEN`,
+        { encoding: 'utf8', timeout: 15000 }
+      );
+      const portMatches = lsof.matchAll(/:(\d+)\s+\(LISTEN\)/g);
+      const ports = Array.from(portMatches).map(m => parseInt(m[1], 10));
+      const candidates = ports.filter(p => p > extPort).sort((a, b) => a - b);
+      if (candidates.length > 0) return candidates[0];
+      if (ports.length > 0) return ports[0];
+    } catch {
+      // Fall through
+    }
+  }
+  return extPort + 3;
+}
+
+/**
  * Extract CSRF token from running Windsurf language server process
  */
 export function getCSRFToken(): string {
   const processInfo = getLanguageServerProcess();
-  
   if (!processInfo) {
     throw new WindsurfError(
       'Windsurf language server not found. Is Windsurf running?',
       WindsurfErrorCode.NOT_RUNNING
     );
   }
-  
   const match = processInfo.match(/--csrf_token\s+([a-f0-9-]+)/);
-  if (match?.[1]) {
-    return match[1];
-  }
-  
+  if (match?.[1]) return match[1];
   throw new WindsurfError(
     'CSRF token not found in Windsurf process. Is Windsurf running?',
     WindsurfErrorCode.CSRF_MISSING
@@ -135,60 +169,21 @@ export function getCSRFToken(): string {
 
 /**
  * Get the language server gRPC port dynamically using lsof
- * The port offset from extension_server_port varies (--random_port flag), so we use lsof
  */
 export function getPort(): number {
   const processInfo = getLanguageServerProcess();
-  
   if (!processInfo) {
     throw new WindsurfError(
       'Windsurf language server not found. Is Windsurf running?',
       WindsurfErrorCode.NOT_RUNNING
     );
   }
-  
-  // Extract PID from ps output (second column)
   const pidMatch = processInfo.match(/^\s*\S+\s+(\d+)/);
   const pid = pidMatch ? pidMatch[1] : null;
-  
-  // Get extension_server_port as a reference point
   const portMatch = processInfo.match(/--extension_server_port\s+(\d+)/);
   const extPort = portMatch ? parseInt(portMatch[1], 10) : null;
-  
-  // Use lsof to find actual listening ports for this specific PID
-  if (process.platform !== 'win32' && pid) {
-    try {
-      const lsof = execSync(
-        `lsof -a -p ${pid} -i -P -n 2>/dev/null | grep LISTEN`,
-        { encoding: 'utf8', timeout: 15000 }
-      );
-      
-      // Extract all listening ports
-      const portMatches = lsof.matchAll(/:(\d+)\s+\(LISTEN\)/g);
-      const ports = Array.from(portMatches).map(m => parseInt(m[1], 10));
-      
-      if (ports.length > 0) {
-        // If we have extension_server_port, prefer the port closest to it (usually +3)
-        if (extPort) {
-          // Sort by distance from extPort and pick the closest one > extPort
-          const candidatePorts = ports.filter(p => p > extPort).sort((a, b) => a - b);
-          if (candidatePorts.length > 0) {
-            return candidatePorts[0]; // Return the first port after extPort
-          }
-        }
-        // Otherwise just return the first listening port
-        return ports[0];
-      }
-    } catch {
-      // Fall through to offset-based approach
-    }
-  }
-  
-  // Fallback: try common offsets (+3, +2, +4)
-  if (extPort) {
-    return extPort + 3;
-  }
-  
+  if (pid && extPort) return resolvePort(pid, extPort);
+  if (extPort) return extPort + 3;
   throw new WindsurfError(
     'Windsurf language server port not found. Is Windsurf running?',
     WindsurfErrorCode.NOT_RUNNING
@@ -276,14 +271,38 @@ export function getWindsurfVersion(): string {
 // ============================================================================
 
 /**
- * Get all credentials needed to communicate with Windsurf
+ * Get all credentials needed to communicate with Windsurf.
+ * Parses a single process line atomically to avoid CSRF/port mismatches
+ * when multiple Windsurf windows are open.
  */
 export function getCredentials(): WindsurfCredentials {
+  const processInfo = getLanguageServerProcess();
+  if (!processInfo) {
+    throw new WindsurfError(
+      'Windsurf language server not found. Is Windsurf running?',
+      WindsurfErrorCode.NOT_RUNNING
+    );
+  }
+
+  const lines = processInfo.split('\n').filter(l => l.includes('--csrf_token'));
+  let parsed: ReturnType<typeof parseProcessLine> = null;
+  for (const line of lines) {
+    parsed = parseProcessLine(line);
+    if (parsed) break;
+  }
+
+  if (!parsed) {
+    throw new WindsurfError(
+      'Could not parse Windsurf process info',
+      WindsurfErrorCode.CSRF_MISSING
+    );
+  }
+
   return {
-    csrfToken: getCSRFToken(),
-    port: getPort(),
+    csrfToken: parsed.csrf,
+    port: resolvePort(parsed.pid, parsed.extPort),
     apiKey: getApiKey(),
-    version: getWindsurfVersion(),
+    version: parsed.version,
   };
 }
 
